@@ -152,9 +152,7 @@ def build_torch(
     }
     if cann_version:
         manifest["cann_version"] = cann_version
-    # Optional direct-launch libraries go into the freshly staged package.
-    # An incremental build with a different SDK cannot pick up an old .so.
-    optional_dir = package / "lib" if native_build.selection_kind == "all" else ""
+    (package / "_build_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     run(
         [
             "cmake",
@@ -169,7 +167,6 @@ def build_torch(
             "-DSGL_HOST_OPERATORS=" + ";".join(native_build.host_operators),
             "-DSGL_CANN_VENDOR=" + str(native_build.vendor),
             "-DSGL_TORCH_LIBRARY_DIR=" + str(directory / "lib"),
-            "-DSGL_TORCH_OPTIONAL_DIR=" + str(optional_dir),
         ],
         directory / "configure.log",
         cwd=source_root,
@@ -181,11 +178,7 @@ def build_torch(
     library = directory / "lib/libsgl_kernel_npu.so"
     if not library.is_file() or not library.stat().st_size:
         raise RuntimeError("Missing Torch library: {}".format(library))
-    (package / "lib").mkdir(exist_ok=True)
-    if (package / "lib/libsgl_kernel_npu_o_proj_allreduce.so").is_file():
-        manifest["operators_by_type"]["ascendc"] = ["o_proj_allreduce"]
-        manifest["operators"] = sorted([*manifest["operators"], "o_proj_allreduce"])
-    (package / "_build_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    (package / "lib").mkdir()
     shutil.copy2(library, package / "lib" / library.name)
     print("TORCH_PACKAGE: " + str(package), flush=True)
     return package

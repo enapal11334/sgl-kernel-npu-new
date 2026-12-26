@@ -11,9 +11,10 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
 
-#include "o_proj_allreduce.h"
+#include "../op_kernel/o_proj_allreduce.h"
 
 namespace sgl_kernel_npu::o_proj {
+void register_hccl_context(torch::Library &m);
 void check_workspace(const at::Tensor &view, int64_t rank, int64_t world, aclrtStream stream);
 
 namespace {
@@ -95,6 +96,7 @@ void o_proj_npu(const at::Tensor &x, const at::Tensor &packed_weight, const at::
 
 TORCH_LIBRARY_FRAGMENT(npu, m)
 {
+    register_hccl_context(m);
     m.def(
         "o_proj_allreduce(Tensor x, Tensor packed_weight, Tensor scale, Tensor offset, Tensor deq_scale, "
         "Tensor quant_bias, Tensor(a!) out, Tensor(b!) workspace, int rank, int world, bool dynamic) -> ()");

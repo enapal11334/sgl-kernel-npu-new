@@ -13,12 +13,11 @@
 #include <torch/library.h>
 #include <torch_npu/csrc/aten/common/from_blob.h>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
-#include <acl/acl.h>
-#include <hccl/hccl_comm.h>
 
-#include "o_proj_allreduce.h"
+#include "../op_kernel/o_proj_allreduce.h"
+#include "hccl_api.h"
 
-extern "C" bool direct_kernel_soc_query_failed() noexcept;
+extern "C" bool sgl_o_proj_soc_query_failed() noexcept;
 
 namespace sgl_kernel_npu::o_proj {
 namespace {
@@ -50,17 +49,28 @@ void check_window(void *base, uint64_t available, uint32_t required)
 
 bool available_locked()
 {
+    if (sgl_o_proj_soc_query_failed()) {
+        TORCH_WARN_ONCE("o_proj unavailable: SoC query failed during AscendC kernel registration");
+        return false;
+    }
     // Arch 2201 wheels also run on A2. Direct HCCS access is A3-only.
     constexpr char a3[] = "Ascend910_93";
     const char *soc = aclrtGetSocName();
     int32_t device = -1;
     int64_t cubes = 0;
     int64_t vectors = 0;
-    return active.expired() && !direct_kernel_soc_query_failed() && soc != nullptr &&
-           strncasecmp(soc, a3, sizeof(a3) - 1) == 0 && aclrtGetDevice(&device) == ACL_SUCCESS &&
-           aclGetDeviceCapability(device, ACL_DEVICE_INFO_AI_CORE_NUM, &cubes) == ACL_SUCCESS &&
-           aclGetDeviceCapability(device, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &vectors) == ACL_SUCCESS &&
-           cubes >= OProj::kMaxTiles && vectors >= OProj::kMaxTiles * OProj::kLanes;
+    if (!active.expired() || soc == nullptr || strncasecmp(soc, a3, sizeof(a3) - 1) != 0 ||
+        aclrtGetDevice(&device) != ACL_SUCCESS ||
+        aclGetDeviceCapability(device, ACL_DEVICE_INFO_AI_CORE_NUM, &cubes) != ACL_SUCCESS ||
+        aclGetDeviceCapability(device, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &vectors) != ACL_SUCCESS ||
+        cubes < OProj::kMaxTiles || vectors < OProj::kMaxTiles * OProj::kLanes) {
+        return false;
+    }
+    if (!hccl_api()) {
+        TORCH_WARN_ONCE("o_proj unavailable: cannot load libhcomm.so or resolve required HCCL channel APIs");
+        return false;
+    }
+    return true;
 }
 
 class OProjHcclContext : public torch::CustomClassHolder
@@ -75,7 +85,9 @@ public:
     at::Tensor root_info() const
     {
         HcclRootInfo root{};
-        check_hccl(HcclGetRootInfo(&root), "HcclGetRootInfo");
+        const auto &api = hccl_api();
+        TORCH_CHECK(api, "Missing o_proj HCOMM channel APIs");
+        check_hccl(api.get_root_info(&root), "HcclGetRootInfo");
         auto options = at::TensorOptions().device(at::kCPU).dtype(at::kByte);
         auto bytes = at::empty({static_cast<int64_t>(sizeof(root))}, options);
         std::memcpy(bytes.data_ptr(), &root, sizeof(root));
@@ -102,9 +114,10 @@ public:
         HcclCommConfig config{};
         HcclCommConfigInit(&config);
         config.hcclBufferSize = (size + mib - 1) / mib;
-        check_hccl(HcclCommInitRootInfoConfig(world, &root, rank, &config, &ws.comm), "HcclCommInitRootInfoConfig");
+        const auto &api = hccl_api();
+        check_hccl(api.init_comm(world, &root, rank, &config, &ws.comm), "HcclCommInitRootInfoConfig");
         uint64_t capacity = 0;
-        check_hccl(HcclGetHcclBuffer(ws.comm, &ws.base, &capacity), "HcclGetHcclBuffer");
+        check_hccl(api.get_buffer(ws.comm, &ws.base, &capacity), "HcclGetHcclBuffer");
         check_window(ws.base, capacity, size);
     }
 
@@ -124,7 +137,8 @@ public:
             descs[step].channelProtocol = COMM_PROTOCOL_HCCS;
         }
         // A3 uses AICPU_TS to establish HCCS channels once. The fused AIVs access the windows directly.
-        check_hccl(HcclChannelAcquire(ws.comm, COMM_ENGINE_AICPU_TS, descs.data(), count, channels.data()),
+        const auto &api = hccl_api();
+        check_hccl(api.acquire_channels(ws.comm, COMM_ENGINE_AICPU_TS, descs.data(), count, channels.data()),
                    "HcclChannelAcquire");
         const uint32_t size = o_proj_workspace_size(ws.world);
         std::vector<uint64_t> bases(ws.world, 0);
@@ -132,7 +146,7 @@ public:
         for (uint32_t step = 0; step < count; ++step) {
             void *peer = nullptr;
             uint64_t capacity = 0;
-            check_hccl(HcclChannelGetHcclBuffer(ws.comm, channels[step], &peer, &capacity), "HcclChannelGetHcclBuffer");
+            check_hccl(api.get_peer_buffer(ws.comm, channels[step], &peer, &capacity), "HcclChannelGetHcclBuffer");
             check_window(peer, capacity, size);
             bases[descs[step].remoteRank] = reinterpret_cast<uintptr_t>(peer);
         }
@@ -163,7 +177,7 @@ public:
         c10_npu::NPUGuard guard(ws.device);
         ws.view = at::Tensor();
         if (ws.comm) {
-            check_hccl(HcclCommDestroy(ws.comm), "HcclCommDestroy");
+            check_hccl(hccl_api().destroy_comm(ws.comm), "HcclCommDestroy");
         }
         workspace_.reset();
     }
@@ -185,7 +199,7 @@ void check_workspace(const at::Tensor &view, int64_t rank, int64_t world, aclrtS
     ws->stream_bound = true;
 }
 
-TORCH_LIBRARY_FRAGMENT(npu, m)
+void register_hccl_context(torch::Library &m)
 {
     m.class_<OProjHcclContext>("OProjHcclContext")
         .def(torch::init<>())

@@ -1,88 +1,133 @@
 # SPDX-License-Identifier: Apache-2.0
-# This direct-launch operator needs a private HCCL communicator and its own
-# registration library. Skip the native RUN and subset declaration scans.
-if(NOT PROJECT_NAME STREQUAL "sgl_cann_torch" OR NOT SGL_TORCH_OPTIONAL_DIR
-   OR NOT SGL_ARCH_VERSION STREQUAL "2201")
+# Native selection feeds both the wheel manifest and the Torch adapter build.
+if(NOT SGL_ARCH_VERSION STREQUAL "2201")
+    return()
+endif()
+if(PROJECT_NAME STREQUAL "sgl_cann_ops")
+    if(NOT SGL_BUILD_WHEEL OR NOT SGL_NATIVE_OPERATORS STREQUAL "ALL")
+        return()
+    endif()
+elseif(PROJECT_NAME STREQUAL "sgl_cann_torch")
+    if(NOT "o_proj_allreduce" IN_LIST SGL_HOST_OPERATORS)
+        return()
+    endif()
+else()
     return()
 endif()
 
-# The CI container exports the CANN root. Some SDK installations only
-# provide the AscendC CMake files under the host-specific subdirectory.
-find_file(SGL_ASCENDC_CMAKE ascendc.cmake
-    PATHS "${sdk}" "${sdk}/${CMAKE_SYSTEM_PROCESSOR}-linux"
+set(o_proj_sdk "$ENV{ASCEND_HOME_PATH}")
+find_file(SGL_O_PROJ_ASCENDC_CMAKE ascendc.cmake
+    PATHS "${o_proj_sdk}" "${o_proj_sdk}/${CMAKE_HOST_SYSTEM_PROCESSOR}-linux"
     PATH_SUFFIXES tools/tikcpp/ascendc_kernel_cmake
         compiler/tikcpp/ascendc_kernel_cmake ascendc_devkit/tikcpp/samples/cmake
     NO_DEFAULT_PATH)
-if(NOT SGL_ASCENDC_CMAKE)
-    message(STATUS "Skipping o_proj_allreduce (ascendc.cmake not found under ${sdk})")
-    return()
-endif()
-if(NOT EXISTS "${torch_npu_root}/include/torch_npu/csrc/aten/common/from_blob.h")
-    message(STATUS "Skipping o_proj_allreduce (missing torch_npu from_blob.h under ${torch_npu_root})")
-    return()
-endif()
-
-# Check the same headers and libraries used by the target. The A3 PR image
-# ships CANN 9.2.0. Keep the check independent of the SDK patch level.
-include(CheckCXXSourceCompiles)
-set(o_proj_includes "${sdk}/include" "${sdk}/include/hccl" "${sdk}/include/hcomm")
-set(o_proj_libraries "${ACL_LIBRARY}" runtime hcomm c_sec)
-set(CMAKE_REQUIRED_INCLUDES ${o_proj_includes})
-set(CMAKE_REQUIRED_LINK_OPTIONS "-L${sdk}/lib64" "-Wl,-rpath-link,${sdk}/lib64")
-set(CMAKE_REQUIRED_LIBRARIES ${o_proj_libraries})
-set(CMAKE_REQUIRED_DEFINITIONS -DHCOMM_WEAK_SYMBOL=)
-check_cxx_source_compiles([=[
-    #include <acl/acl.h>
-    #include <hccl/hccl_comm.h>
-    int main() {
-        HcclRootInfo root{};
-        HcclCommConfig config{};
-        HcclComm comm = nullptr;
-        HcclGetRootInfo(&root);
-        HcclCommConfigInit(&config);
-        config.hcclBufferSize = 1;
-        HcclCommInitRootInfoConfig(2, &root, 0, &config, &comm);
-        void *base = nullptr;
-        uint64_t size = 0;
-        HcclGetHcclBuffer(comm, &base, &size);
-        HcclChannelDesc desc{};
-        ChannelHandle channel{};
-        HcclChannelDescInit(&desc, 1);
-        desc.remoteRank = 1;
-        desc.channelProtocol = COMM_PROTOCOL_HCCS;
-        HcclChannelAcquire(comm, COMM_ENGINE_AICPU_TS, &desc, 1, &channel);
-        HcclChannelGetHcclBuffer(comm, channel, &base, &size);
-        return HcclCommDestroy(comm);
-    }
-]=] SGL_HAS_O_PROJ_HCCL_CHANNELS)
-if(NOT SGL_HAS_O_PROJ_HCCL_CHANNELS)
-    message(STATUS "Skipping o_proj_allreduce (CANN HCCL channel APIs unavailable)")
+find_program(SGL_O_PROJ_OBJCOPY NAMES objcopy llvm-objcopy)
+# The SDK's inline channel descriptor initializers use memset_s.
+find_library(SGL_O_PROJ_SECUREC c_sec PATHS "${o_proj_sdk}/lib64" NO_DEFAULT_PATH)
+if(NOT SGL_O_PROJ_ASCENDC_CMAKE OR NOT SGL_O_PROJ_OBJCOPY OR NOT SGL_O_PROJ_SECUREC)
+    if(PROJECT_NAME STREQUAL "sgl_cann_torch")
+        message(FATAL_ERROR "Missing AscendC, objcopy or c_sec for selected o_proj_allreduce")
+    endif()
+    message(STATUS "Skipping o_proj_allreduce (AscendC, objcopy or c_sec unavailable)")
     return()
 endif()
 
-set(ASCEND_HOME_PATH "${sdk}")
-set(ASCEND_CANN_PACKAGE_PATH "${sdk}")
+if(PROJECT_NAME STREQUAL "sgl_cann_ops")
+    # Discovery precedes enable_language(CXX). Check the actual headers without
+    # loading torch_npu or requiring a link-time HCCL dependency.
+    execute_process(COMMAND "${Python3_EXECUTABLE}" -c [=[
+import importlib.util
+import pathlib
+spec = importlib.util.find_spec("torch_npu")
+raise SystemExit(not (spec and spec.origin and (pathlib.Path(spec.origin).parent /
+    "include/torch_npu/csrc/aten/common/from_blob.h").is_file()))
+]=] RESULT_VARIABLE missing_header)
+    if(NOT missing_header EQUAL 0)
+        message(STATUS "Skipping o_proj_allreduce (missing torch_npu from_blob.h)")
+        return()
+    endif()
+    if(CMAKE_CXX_COMPILER)
+        set(o_proj_cxx "${CMAKE_CXX_COMPILER}")
+    elseif(NOT "$ENV{CXX}" STREQUAL "")
+        separate_arguments(o_proj_cxx NATIVE_COMMAND "$ENV{CXX}")
+    else()
+        set(o_proj_cxx c++)
+    endif()
+    # Also check the two inline initializers and the channel fields used at setup.
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/check_hccl.cpp" CONTENT [=[
+#include "hccl_api.h"
+void check_hccl_headers() {
+    HcclCommConfig config{};
+    HcclCommConfigInit(&config);
+    config.hcclBufferSize = 1;
+    HcclChannelDesc desc{};
+    HcclChannelDescInit(&desc, 1);
+    desc.remoteRank = 1;
+    desc.channelProtocol = COMM_PROTOCOL_HCCS;
+    (void)COMM_ENGINE_AICPU_TS;
+}
+]=] @ONLY)
+    execute_process(COMMAND ${o_proj_cxx} -std=c++17 -fsyntax-only
+        "-I${CMAKE_CURRENT_SOURCE_DIR}/op_host"
+        "-I${o_proj_sdk}/include" "-I${o_proj_sdk}/include/hccl" "-I${o_proj_sdk}/include/hcomm"
+        "${CMAKE_CURRENT_BINARY_DIR}/check_hccl.cpp"
+        RESULT_VARIABLE probe_status ERROR_VARIABLE probe_error)
+    if(NOT probe_status EQUAL 0)
+        message(STATUS "Skipping o_proj_allreduce (incompatible HCCL headers): ${probe_error}")
+        return()
+    endif()
+endif()
+
+sgl_register_operator(
+    ID o_proj_allreduce
+    EXECUTION_UNIT HOST
+    SUPPORTED_ARCHS 2201
+    CPP_SOURCES op_host/hccl_context.cpp
+    TORCH_ADAPTER op_host/torch_binding.cpp
+)
+
+function(sgl_configure_o_proj_host)
+    if(TARGET sgl_host_operators AND "o_proj_allreduce" IN_LIST host_operators)
+        set_property(SOURCE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/op_host/hccl_context.cpp"
+            TARGET_DIRECTORY sgl_host_operators APPEND PROPERTY INCLUDE_DIRECTORIES
+            "${ASCEND_CANN_PACKAGE_PATH}/include" "${ASCEND_CANN_PACKAGE_PATH}/include/hccl"
+            "${ASCEND_CANN_PACKAGE_PATH}/include/hcomm")
+    endif()
+endfunction()
+if(PROJECT_NAME STREQUAL "sgl_cann_ops")
+    cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL sgl_configure_o_proj_host)
+    return()
+endif()
+
+set(ASCEND_HOME_PATH "${o_proj_sdk}")
+set(ASCEND_CANN_PACKAGE_PATH "${o_proj_sdk}")
 set(SOC_VERSION Ascend910_9382)
 set(RUN_MODE npu)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-include("${SGL_ASCENDC_CMAKE}")
+include("${SGL_O_PROJ_ASCENDC_CMAKE}")
 ascendc_library(o_proj_allreduce_kernel STATIC "${CMAKE_CURRENT_SOURCE_DIR}/op_kernel/o_proj_allreduce.cpp")
 if(TARGET o_proj_allreduce_kernel_interface)
     set_property(TARGET o_proj_allreduce_kernel_interface APPEND PROPERTY HOST_COMPILE_OPTIONS -fPIC)
 endif()
 
-set(target sgl_kernel_npu_o_proj_allreduce)
-add_library(${target} SHARED op_host/torch_binding.cpp op_host/hccl_context.cpp op_host/soc_guard.cpp)
-sgl_target_torch_standard(${target} "${torch_version}")
-target_compile_options(${target} PRIVATE ${torch_flags})
-target_compile_definitions(${target} PRIVATE HCOMM_WEAK_SYMBOL=)
-target_include_directories(${target} PRIVATE op_kernel ${o_proj_includes}
-    "${torch_npu_root}/include" ${Python3_INCLUDE_DIRS})
-target_link_directories(${target} PRIVATE "${sdk}/lib64")
-target_link_options(${target} PRIVATE "LINKER:--wrap=aclrtGetSocName")
-# Keep the registration-only objects emitted by ascendc_library.
-target_link_libraries(${target} PRIVATE
-    "-Wl,--whole-archive" o_proj_allreduce_kernel "-Wl,--no-whole-archive"
-    ${TORCH_LIBRARIES} "${TORCH_NPU_LIBRARY}" ${o_proj_libraries})
-set_target_properties(${target} PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${SGL_TORCH_OPTIONAL_DIR}"
-    CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON SKIP_BUILD_RPATH ON INSTALL_RPATH "")
+# Scope the SoC guard to AscendC's registration objects. Wrapping the symbol
+# on libsgl_kernel_npu.so itself would also intercept unrelated operators.
+set(guarded_archive "${CMAKE_CURRENT_BINARY_DIR}/libo_proj_allreduce_guarded.a")
+add_custom_command(OUTPUT "${guarded_archive}"
+    COMMAND "${SGL_O_PROJ_OBJCOPY}" --redefine-sym aclrtGetSocName=sgl_o_proj_checked_soc_name
+        "$<TARGET_FILE:o_proj_allreduce_kernel>" "${guarded_archive}"
+    DEPENDS o_proj_allreduce_kernel "$<TARGET_FILE:o_proj_allreduce_kernel>"
+    VERBATIM)
+add_custom_target(o_proj_guarded_kernel DEPENDS "${guarded_archive}")
+set_property(TARGET o_proj_guarded_kernel PROPERTY SGL_ARCHIVE "${guarded_archive}")
+
+function(sgl_link_o_proj_allreduce)
+    get_target_property(archive o_proj_guarded_kernel SGL_ARCHIVE)
+    find_library(SGL_O_PROJ_RUNTIME runtime PATHS "${sdk}/lib64" NO_DEFAULT_PATH REQUIRED)
+    add_dependencies(sgl_kernel_npu o_proj_guarded_kernel)
+    target_sources(sgl_kernel_npu PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/op_host/soc_guard.cpp")
+    target_link_libraries(sgl_kernel_npu PRIVATE
+        "-Wl,--whole-archive" "${archive}" "-Wl,--no-whole-archive"
+        "${SGL_O_PROJ_RUNTIME}" "${SGL_O_PROJ_SECUREC}")
+endfunction()
+cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL sgl_link_o_proj_allreduce)

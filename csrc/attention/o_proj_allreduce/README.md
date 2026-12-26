@@ -10,23 +10,50 @@ projection and a BF16 butterfly sum. The implementation is adapted from
 Use the SGLang A3 PR environment on Linux. Both repositories target CANN
 9.2.0, Python 3.12, PyTorch 2.13.0 and torch-npu 2.13.0. Build and run with
 the same host architecture and framework versions. The full arch 2201 wheel
-checks for AscendC, torch-npu development headers and HCCL channel APIs.
-Subset builds, standalone RUN installers and arch 3510 omit this library.
-Initialize the repository's submodules before building from a fresh checkout.
+registers the operator and its context in `libsgl_kernel_npu.so`. It requires
+AscendC, `objcopy`, `libc_sec`, torch-npu development headers and HCCL channel
+headers. Subset builds, standalone RUN installers and arch 3510 omit the operator.
+Run these commands in a fresh checkout. The temporary installation keeps the
+existing Python environment intact.
 
 ```bash
 git submodule update --init --recursive
 source /usr/local/Ascend/cann/set_env.sh
 set -eo pipefail
 python3 setup.py --arch-version 2201
-unzip -l output/sgl_kernel_npu-*.whl | grep libsgl_kernel_npu_o_proj_allreduce.so
-python3 -m pip install --force-reinstall --no-deps output/sgl_kernel_npu-*.whl
+grep -Fx o_proj_allreduce build/cann/selected-host-operators.txt
+wheel_dir=$(mktemp -d)
+python3 -m pip install --no-deps --target "$wheel_dir" output/sgl_kernel_npu-*.whl
+export PYTHONPATH="$wheel_dir${PYTHONPATH:+:$PYTHONPATH}"
+lib="$wheel_dir/sgl_kernel_npu/lib"
+test -f "$lib/libsgl_kernel_npu.so"
+test ! -e "$lib/libsgl_kernel_npu_o_proj_allreduce.so"
+if readelf -d "$lib/libsgl_kernel_npu.so" | grep -E 'NEEDED.*libhcomm\.so'; then
+    echo "Unexpected direct HCOMM dependency"
+    exit 1
+fi
 ```
 
-If the library is missing, check `build/torch/configure.log` for
-`Skipping o_proj_allreduce`. A successful wheel build alone does not guarantee
-that the optional library was built. With an older toolkit layout, source
+If the operator is missing, check `build/cann/configure.log` for
+`Skipping o_proj_allreduce`. With an older toolkit layout, source
 `/usr/local/Ascend/ascend-toolkit/set_env.sh` instead.
+
+On A3, check import before device selection. The context resolves the HCCL
+entry points from `libhcomm.so` on the first availability check. If any rank
+lacks an entry point, all ranks fall back before communicator initialization.
+
+```bash
+python3 - <<'PY'
+import sgl_kernel_npu
+import torch
+
+print(sgl_kernel_npu.__file__)
+assert hasattr(torch.ops.npu, "o_proj_allreduce"), "Missing operator registration"
+torch.npu.set_device(0)
+assert torch.classes.npu.OProjHcclContext().available(), "Check A3 SoC and HCOMM APIs"
+print("Main library and o_proj context ready")
+PY
+```
 
 ## Calling the operator
 
@@ -84,11 +111,12 @@ ranks. A failure during a collective must propagate to the worker.
 
 ## Verification
 
-To test your deployment TP size, run from the repository root after installing
-the wheel. Device-side polling has no timeout, so bound the test externally.
+Run from the repository root in the same shell. Start with two ranks, then
+repeat at the deployment TP size. Device-side polling has no timeout, so
+bound the test externally.
 
 ```bash
-for tp in 16 8; do
+for tp in 2 8 16; do
     timeout --kill-after=30s 600s torchrun --standalone --nproc-per-node="$tp" \
         -m pytest --noconftest -qs -x tests/python/sgl_kernel_npu/test_o_proj_allreduce.py
 done

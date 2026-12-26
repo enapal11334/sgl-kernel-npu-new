@@ -2,7 +2,6 @@
 """Ascend A3 W8A8 attention output projection with a dedicated HCCL window."""
 
 import logging
-from pathlib import Path
 from typing import Optional
 
 import torch
@@ -11,9 +10,6 @@ import torch_npu
 
 logger = logging.getLogger(__name__)
 
-_LIBRARY = (
-    Path(__file__).resolve().parents[1] / "lib/libsgl_kernel_npu_o_proj_allreduce.so"
-)
 _NCHW, _ND = 0, 2
 _A3_SOC_FAMILY = 25
 
@@ -109,14 +105,16 @@ class OProjAllReduce:
         ready = False
         root = None
         try:
-            if torch_npu._C._npu_get_soc_version() // 10 == _A3_SOC_FAMILY:
-                torch.ops.load_library(str(_LIBRARY))
+            # The main library registers both bindings only in supported builds.
+            # All ranks must vote even if a local binding or HCCL API is absent.
+            is_a3 = torch_npu._C._npu_get_soc_version() // 10 == _A3_SOC_FAMILY
+            if is_a3 and hasattr(torch.ops.npu, "o_proj_allreduce"):
                 context = torch.classes.npu.OProjHcclContext()
                 ready = context.available()
                 if ready and rank == 0:
                     root = context.root_info()
         except (AttributeError, OSError, RuntimeError) as exc:
-            logger.warning("Cannot load o_proj AllReduce on rank %d: %s", rank, exc)
+            logger.warning("Cannot prepare o_proj AllReduce on rank %d: %s", rank, exc)
             ready = False
         peers = _gather(cpu_group, (ready, root))
         if not all(ok for ok, _ in peers) or peers[0][1] is None:

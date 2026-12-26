@@ -195,7 +195,7 @@ def main(argv=None):
         prepare_output()
 
     if native_build is None:
-        native_build = native()
+        native_build = native(standalone=True) if args.artifact == "run" else native()
     if args.artifact == "run":
         destination = (
             output

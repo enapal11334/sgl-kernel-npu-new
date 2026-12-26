@@ -148,14 +148,14 @@ def _peer_votes(runtime, rank, votes):
 
 
 @pytest.mark.parametrize("world", [1, 3, 32])
-def test_unsupported_world_skips_loading(wrapper, runtime, world):
+def test_unsupported_world_skips_setup(wrapper, runtime, world):
     runtime.dist.get_world_size.return_value = world
     weight = torch.empty(64, 256, dtype=torch.int8)
     assert wrapper.OProjAllReduce.max_batch_size(weight, world) == 0
     assert (
         wrapper.OProjAllReduce.create(sentinel.cpu_group, sentinel.device_group) is None
     )
-    runtime.torch.ops.load_library.assert_not_called()
+    runtime.torch.classes.npu.OProjHcclContext.assert_not_called()
     runtime.dist.all_gather_object.assert_not_called()
 
 
@@ -165,17 +165,34 @@ def test_other_soc_votes_unavailable(wrapper, runtime):
     assert (
         wrapper.OProjAllReduce.create(sentinel.cpu_group, sentinel.device_group) is None
     )
-    runtime.torch.ops.load_library.assert_not_called()
+    runtime.torch.classes.npu.OProjHcclContext.assert_not_called()
     assert runtime.dist.all_gather_object.call_args.args[1] == (False, None)
 
 
+@pytest.mark.parametrize("missing", ["operator", "context"])
+def test_missing_main_library_binding_votes_unavailable(wrapper, runtime, missing):
+    if missing == "operator":
+        del runtime.torch.ops.npu.o_proj_allreduce
+    else:
+        runtime.torch.classes.npu.OProjHcclContext.side_effect = RuntimeError(
+            "Class is not registered"
+        )
+    _peer_votes(runtime, 1, [(True, sentinel.root)])
+    assert (
+        wrapper.OProjAllReduce.create(sentinel.cpu_group, sentinel.device_group) is None
+    )
+    assert runtime.dist.all_gather_object.call_args.args[1] == (False, None)
+    runtime.native.init_comm.assert_not_called()
+    runtime.torch.ops.load_library.assert_not_called()
+
+
 @pytest.mark.parametrize("local_failure", [True, False], ids=["local", "peer"])
-@pytest.mark.parametrize("stage", [0, 1, 2], ids=["load", "init", "connect"])
+@pytest.mark.parametrize("stage", [0, 1, 2], ids=["availability", "init", "connect"])
 def test_setup_failure_is_collective(wrapper, runtime, stage, local_failure):
     votes = [(True, None), True, True]
     if local_failure:
         if stage == 0:
-            runtime.torch.ops.load_library.side_effect = OSError("missing extension")
+            runtime.native.available.return_value = False
         elif stage == 1:
             runtime.native.init_comm.side_effect = RuntimeError("init failed")
         else:
@@ -193,6 +210,8 @@ def test_setup_failure_is_collective(wrapper, runtime, stage, local_failure):
     if stage == 0:
         runtime.native.init_comm.assert_not_called()
         runtime.native.close.assert_not_called()
+        if local_failure:
+            runtime.native.root_info.assert_not_called()
     else:
         runtime.native.close.assert_called_once_with()
     if stage < 2:
@@ -202,6 +221,7 @@ def test_setup_failure_is_collective(wrapper, runtime, stage, local_failure):
 def test_nonroot_reuses_window_and_closes_once(wrapper, runtime):
     _peer_votes(runtime, 1, [(True, sentinel.root), True, True])
     ctx = wrapper.OProjAllReduce.create(sentinel.cpu_group, sentinel.device_group)
+    runtime.torch.ops.load_library.assert_not_called()
     runtime.native.root_info.assert_not_called()
     runtime.native.init_comm.assert_called_once_with(1, 2, sentinel.root)
     runtime.reset_mock()
