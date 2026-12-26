@@ -12,7 +12,9 @@ Use the SGLang A3 PR environment on Linux. Both repositories target CANN
 the same host architecture and framework versions. The full arch 2201 wheel
 registers the operator and its context in `libsgl_kernel_npu.so`. It requires
 AscendC, `objcopy`, `libc_sec`, torch-npu development headers and HCCL channel
-headers. Subset builds, standalone RUN installers and arch 3510 omit the operator.
+headers. Full arch 2201 RUN and wheel builds share the HCCL context and SoC
+guard in `libsgl_host_operators.a`. Only the wheel builds the AscendC kernel
+and registers the Torch bindings. Subset builds and arch 3510 omit the operator.
 Run these commands in a fresh checkout. The temporary installation keeps the
 existing Python environment intact.
 

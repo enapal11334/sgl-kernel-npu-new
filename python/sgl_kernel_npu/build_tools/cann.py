@@ -125,7 +125,6 @@ def build_cann(
     jobs=None,
     source_root=PROJECT_ROOT,
     build_root=None,
-    standalone=False,
 ):
     """Configure, build, package and install the selected native operators."""
     compute_units = architecture(arch_version, source_root)["compute_units"]
@@ -168,7 +167,6 @@ def build_cann(
         directory,
         "-DSGL_ARCH_VERSION=" + str(arch_version),
         "-DSGL_NATIVE_OPERATORS=" + ";".join(native_operators),
-        "-DSGL_BUILD_WHEEL=" + ("OFF" if standalone else "ON"),
         # HOST compilation must discover Torch in this build Python environment.
         "-DPython3_EXECUTABLE=" + sys.executable,
         "-DSGL_CANN_BUILD_STAGE=KERNEL",

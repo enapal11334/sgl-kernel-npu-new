@@ -4,7 +4,7 @@ if(NOT SGL_ARCH_VERSION STREQUAL "2201")
     return()
 endif()
 if(PROJECT_NAME STREQUAL "sgl_cann_ops")
-    if(NOT SGL_BUILD_WHEEL OR NOT SGL_NATIVE_OPERATORS STREQUAL "ALL")
+    if(NOT SGL_NATIVE_OPERATORS STREQUAL "ALL")
         return()
     endif()
 elseif(PROJECT_NAME STREQUAL "sgl_cann_torch")
@@ -82,7 +82,7 @@ sgl_register_operator(
     ID o_proj_allreduce
     EXECUTION_UNIT HOST
     SUPPORTED_ARCHS 2201
-    CPP_SOURCES op_host/hccl_context.cpp
+    CPP_SOURCES op_host/hccl_context.cpp op_host/soc_guard.cpp
     TORCH_ADAPTER op_host/torch_binding.cpp
 )
 
@@ -125,7 +125,6 @@ function(sgl_link_o_proj_allreduce)
     get_target_property(archive o_proj_guarded_kernel SGL_ARCHIVE)
     find_library(SGL_O_PROJ_RUNTIME runtime PATHS "${sdk}/lib64" NO_DEFAULT_PATH REQUIRED)
     add_dependencies(sgl_kernel_npu o_proj_guarded_kernel)
-    target_sources(sgl_kernel_npu PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/op_host/soc_guard.cpp")
     target_link_libraries(sgl_kernel_npu PRIVATE
         "-Wl,--whole-archive" "${archive}" "-Wl,--no-whole-archive"
         "${SGL_O_PROJ_RUNTIME}" "${SGL_O_PROJ_SECUREC}")
