@@ -4,6 +4,8 @@
 
 #include "o_proj_allreduce_tiling.h"
 #include "kernel_operator.h"
+// The CANN MIX wrapper calls matmul::clearWorkspace before entering the kernel.
+#include "lib/matmul_intf.h"
 
 namespace OProj {
 using namespace AscendC;
