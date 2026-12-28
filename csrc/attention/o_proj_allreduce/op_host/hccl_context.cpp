@@ -14,10 +14,8 @@
 #include <torch_npu/csrc/aten/common/from_blob.h>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 
-#include "../op_kernel/o_proj_allreduce.h"
+#include "../op_kernel/o_proj_allreduce_tiling.h"
 #include "hccl_api.h"
-
-extern "C" bool sgl_o_proj_soc_query_failed() noexcept;
 
 namespace sgl_kernel_npu::o_proj {
 namespace {
@@ -49,10 +47,6 @@ void check_window(void *base, uint64_t available, uint32_t required)
 
 bool available_locked()
 {
-    if (sgl_o_proj_soc_query_failed()) {
-        TORCH_WARN_ONCE("o_proj unavailable: SoC query failed during AscendC kernel registration");
-        return false;
-    }
     // Arch 2201 wheels also run on A2. Direct HCCS access is A3-only.
     constexpr char a3[] = "Ascend910_93";
     const char *soc = aclrtGetSocName();

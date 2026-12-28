@@ -7,7 +7,7 @@
 | `ascendc` | A3 only | Unsupported |
 | `torch_native` | A3 only | Unsupported |
 
-Use 2, 4, 8 or 16 TP ranks on one A3 host with direct HCCS access between communicating peers. Both backends require a context from the full 2201 wheel with HCCL channel support. See the [build and verification instructions](../../../../../csrc/attention/o_proj_allreduce/README.md).
+Use 2, 4, 8 or 16 TP ranks on one A3 host with direct HCCS access between communicating peers. Both backends require an arch 2201 wheel built with `o_proj_allreduce` and HCCL channel support. See the [build and verification instructions](../../../../../csrc/attention/o_proj_allreduce/README.md).
 
 ## Signature
 

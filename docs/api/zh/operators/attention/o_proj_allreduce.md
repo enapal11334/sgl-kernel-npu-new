@@ -7,7 +7,7 @@
 | `ascendc` | 仅 A3 | 不支持 |
 | `torch_native` | 仅 A3 | 不支持 |
 
-在同一台 A3 主机上使用 2、4、8 或 16 个 TP rank，通信对端之间需要支持 HCCS 直连。两个后端都使用同一个上下文。请安装包含该算子和 HCCL 通道支持的完整 2201 wheel，详见[构建及验证说明](../../../../../csrc/attention/o_proj_allreduce/README.md)。
+在同一台 A3 主机上使用 2、4、8 或 16 个 TP rank，通信对端之间需要支持 HCCS 直连。两个后端都使用同一个上下文。请安装包含 `o_proj_allreduce` 和 HCCL 通道支持的 2201 wheel，详见[构建及验证说明](../../../../../csrc/attention/o_proj_allreduce/README.md)。
 
 ## 接口
 
