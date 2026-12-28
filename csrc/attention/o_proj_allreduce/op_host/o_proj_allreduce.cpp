@@ -5,6 +5,7 @@
 #include "../op_kernel/o_proj_allreduce_tiling.h"
 #include "register/op_def_registry.h"
 #include "sgl_operator_config.h"
+#include "tiling/platform/platform_ascendc.h"
 
 namespace optiling {
 namespace {
@@ -67,7 +68,13 @@ ge::graphStatus TilingOprojAllreduce(gert::TilingContext *ctx)
 
     auto *raw = ctx->GetRawTilingData();
     auto *workspace = ctx->GetWorkspaceSizes(1);
-    if (!raw || !raw->GetData() || raw->GetCapacity() < sizeof(OProj::TilingData) || !workspace) {
+    auto *platform = platform_ascendc::PlatformAscendCManager::GetInstance();
+    if (!raw || !raw->GetData() || raw->GetCapacity() < sizeof(OProj::TilingData) || !workspace || !platform) {
+        return ge::GRAPH_FAILED;
+    }
+    // The generated MIX wrapper calls matmul::clearWorkspace before the kernel can use its separate HCCL window.
+    workspace[0] = platform->GetLibApiWorkSpaceSize();
+    if (workspace[0] == 0) {
         return ge::GRAPH_FAILED;
     }
     auto *data = ctx->GetTilingData<OProj::TilingData>();
@@ -85,7 +92,6 @@ ge::graphStatus TilingOprojAllreduce(gert::TilingContext *ctx)
     ctx->SetBlockDim(data->n / OProj::kTileN);
     ctx->SetScheduleMode(1);
     ctx->SetTilingKey(*dynamic ? 2 : 1);
-    workspace[0] = 0;
     return ge::GRAPH_SUCCESS;
 }
 }  // namespace
