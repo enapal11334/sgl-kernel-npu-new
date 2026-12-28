@@ -11,6 +11,7 @@ from ..utils.registry import get_impl_by_name, register_impl, register_operator
 __all__ = ["OProjAllReduce", "o_proj_allreduce", "pack_o_proj_weight"]
 _OP = "attention.o_proj_allreduce"
 _ARCH = {Generation.ARCH22}
+_torch_native_fn = None
 
 
 @register_impl(_OP, "auto", supported_generations=_ARCH)
@@ -21,11 +22,16 @@ def _ascendc_impl(x, packed, scale, offset, deq_scale, quant_bias, dynamic, ctx)
 
 @register_impl(_OP, "torch_native", supported_generations=_ARCH)
 def _torch_native_impl(x, packed, scale, offset, deq_scale, quant_bias, dynamic, ctx):
-    from ...implementation.torch_native.attention.o_proj_allreduce import (
-        o_proj_allreduce as reference,
-    )
+    global _torch_native_fn
+    if _torch_native_fn is None:
+        from ...implementation.torch_native.attention.o_proj_allreduce import (
+            o_proj_allreduce as reference,
+        )
 
-    return reference(x, packed, scale, offset, deq_scale, quant_bias, dynamic, ctx)
+        _torch_native_fn = reference
+    return _torch_native_fn(
+        x, packed, scale, offset, deq_scale, quant_bias, dynamic, ctx
+    )
 
 
 @register_operator(_OP)
