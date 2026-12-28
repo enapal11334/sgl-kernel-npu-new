@@ -9,35 +9,40 @@ projection and a BF16 butterfly sum. The implementation is adapted from
 
 Use the SGLang A3 PR environment on Linux. Both repositories target CANN
 9.2.0, Python 3.12, PyTorch 2.13.0 and torch-npu 2.13.0. Build and run with
-the same host architecture and framework versions. The full arch 2201 wheel
-registers the operator and its context in `libsgl_kernel_npu.so`. It requires
-AscendC, `objcopy`, `libc_sec`, torch-npu development headers and HCCL channel
-headers. Full arch 2201 RUN and wheel builds share the HCCL context and SoC
-guard in `libsgl_host_operators.a`. Only the wheel builds the AscendC kernel
-and registers the Torch bindings. Subset builds and arch 3510 omit the operator.
-Run these commands in a fresh checkout. The temporary installation keeps the
-existing Python environment intact.
+the same host architecture and framework versions. The arch 2201 AICORE
+declaration builds `SglOprojAllreduce` through the CANN operator project.
+The Torch adapter in `libsgl_kernel_npu.so` calls the generated ACLNN API
+and owns the HCCL context. It requires the HCCL channel headers, `libc_sec`
+and the torch-npu development headers. Runtime availability is limited to A3.
+
+Use a fresh checkout for the single-operator build below. The temporary
+installation keeps the existing Python environment intact. For SGLang
+integration, build the full wheel with `python3 setup.py --make-clean --arch-version 2201`.
 
 ```bash
 git submodule update --init --recursive
 source /usr/local/Ascend/cann/set_env.sh
 set -eo pipefail
-python3 setup.py --arch-version 2201
-grep -Fx o_proj_allreduce build/cann/selected-host-operators.txt
+python3 setup.py --make-clean --arch-version 2201 --ops o_proj_allreduce --without-third-party
+grep -Fx o_proj_allreduce build/cann/selected-operators.txt
 wheel_dir=$(mktemp -d)
 python3 -m pip install --no-deps --target "$wheel_dir" output/sgl_kernel_npu-*.whl
 export PYTHONPATH="$wheel_dir${PYTHONPATH:+:$PYTHONPATH}"
 lib="$wheel_dir/sgl_kernel_npu/lib"
 test -f "$lib/libsgl_kernel_npu.so"
-test ! -e "$lib/libsgl_kernel_npu_o_proj_allreduce.so"
+vendor="$wheel_dir/sgl_kernel_npu/_cann/vendors/sgl_kernel_npu"
+export ASCEND_CUSTOM_OPP_PATH="$vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+opapi="$vendor/op_api/lib/libcust_opapi.so"
+nm -D --defined-only "$opapi" | grep -w aclnnSglOprojAllreduceGetWorkspaceSize
+nm -D --defined-only "$opapi" | grep -w aclnnSglOprojAllreduce
 if readelf -d "$lib/libsgl_kernel_npu.so" | grep -E 'NEEDED.*libhcomm\.so'; then
     echo "Unexpected direct HCOMM dependency"
     exit 1
 fi
 ```
 
-If the operator is missing, check `build/cann/configure.log` for
-`Skipping o_proj_allreduce`. With an older toolkit layout, source
+If the operator is missing, check `build/cann/configure.log` and the CANN
+operator selection. With an older toolkit layout, source
 `/usr/local/Ascend/ascend-toolkit/set_env.sh` instead.
 
 On A3, check import before device selection. The context resolves the HCCL
@@ -126,7 +131,8 @@ done
 
 The test checks eager execution and graph recapture against native quantized
 matmul, a BF16 sum rounded after each exchange and HCCL SUM. It also replays
-padded graphs with both local K sizes. For GLM-5.2 or GLM-5.3,
+padded graphs with both local K sizes. Run each wheel in a fresh process.
+For GLM-5.2 or GLM-5.3, use the full wheel and
 compare the same requests with the switch off and on. Check the profiler for
-one `o_proj_allreduce_kernel_*` per eligible layer without a second attention
+one `SglOprojAllreduce` kernel per eligible layer without a second attention
 AllReduce. Compare decode latency and peak memory at batch sizes 1, 3, 8 and 9.

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from vllm-ascend (c3d9d04a7), csrc/attention/o_proj_allreduce/op_host/torch_binding.cpp.
 
+#include "aclnn_runtime.h"
+#include "aclnn_sgl_oproj_allreduce.h"
+#include "op_kernel/o_proj_allreduce_tiling.h"
+
+#include <array>
 #include <cstdint>
 
 #include <ATen/ATen.h>
@@ -8,10 +13,6 @@
 #include <acl/acl.h>
 #include <torch/library.h>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
-#include <torch_npu/csrc/core/npu/NPUStream.h>
-#include <torch_npu/csrc/framework/OpCommand.h>
-
-#include "../op_kernel/o_proj_allreduce.h"
 
 namespace sgl_kernel_npu::o_proj {
 void register_hccl_context(torch::Library &m);
@@ -65,32 +66,50 @@ void o_proj_npu(const at::Tensor &x, const at::Tensor &packed_weight, const at::
         at::assert_no_overlap(*input, workspace);
     }
     at::assert_no_overlap(out, workspace);
-    const auto stream = c10_npu::getCurrentNPUStream().stream();
-    check_workspace(workspace, rank, world, stream);
-    const auto m = x.sym_size(0).expect_int();
-    const auto n = out.sym_size(1).expect_int();
-    const auto k = x.sym_size(1).expect_int();
-    const bool prepared = x.scalar_type() == at::kChar;
-    void *x_ptr = x.data_ptr();
-    void *weight_ptr = packed_weight.data_ptr();
-    void *scale_ptr = scale.data_ptr();
-    void *offset_ptr = offset.data_ptr();
-    void *deq_ptr = deq_scale.data_ptr();
-    void *bias_ptr = quant_bias.data_ptr();
-    void *out_ptr = out.data_ptr();
-    void *workspace_ptr = workspace.data_ptr();
-    for (auto *ptr : {x_ptr, weight_ptr, deq_ptr, bias_ptr, out_ptr}) {
+    auto stream = c10_npu::getCurrentNPUStream();
+    const auto aclStream = stream.stream(false);
+    check_workspace(workspace, rank, world, aclStream);
+    for (const auto *ptr : {x.data_ptr(), packed_weight.data_ptr(), deq_scale.data_ptr(), quant_bias.data_ptr(),
+                            out.data_ptr()}) {
         TORCH_CHECK(reinterpret_cast<uintptr_t>(ptr) % 32 == 0, "o_proj_allreduce: unaligned MTE operand");
     }
 
-    at_npu::native::OpCommand cmd;
-    cmd.Name("o_proj_allreduce");
-    cmd.SetCustomHandler([=]() -> int {
-        launch_o_proj_allreduce(stream, x_ptr, weight_ptr, scale_ptr, offset_ptr, deq_ptr, bias_ptr, out_ptr,
-                                workspace_ptr, m, n, k, rank, world, dynamic, prepared);
-        return 0;
-    });
-    cmd.Run();
+    static auto query = reinterpret_cast<decltype(&aclnnSglOprojAllreduceGetWorkspaceSize)>(
+        sgl_cann::op_api_symbol("aclnnSglOprojAllreduceGetWorkspaceSize"));
+    static auto execute = reinterpret_cast<decltype(&aclnnSglOprojAllreduce)>(
+        sgl_cann::op_api_symbol("aclnnSglOprojAllreduce"));
+    // The in-place HCCL window appears once in the generated ACLNN interface.
+    const std::array<at::Tensor, 8> tensors = {x, packed_weight, scale, offset, deq_scale, quant_bias, workspace, out};
+    const std::array<aclDataType, 8> types = {x.scalar_type() == at::kChar ? ACL_INT8 : ACL_BF16, ACL_INT8,
+                                              ACL_FLOAT, ACL_FLOAT, ACL_FLOAT, ACL_INT32, ACL_UINT8, ACL_BF16};
+    std::array<std::shared_ptr<aclTensor>, 8> desc;
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        desc[i] = sgl_cann::tensor_descriptor(tensors[i], types[i]);
+        // The context owns the external HCCL allocation until all ranks drain.
+        if (!tensors[i].is_same(workspace)) {
+            tensors[i].record_stream(stream);
+        }
+    }
+
+    uint64_t bytes = 0;
+    aclOpExecutor *executor = nullptr;
+    auto status = query(desc[0].get(), desc[1].get(), desc[2].get(), desc[3].get(), desc[4].get(), desc[5].get(),
+                        desc[6].get(), rank, world, dynamic, desc[7].get(), &bytes, &executor);
+    TORCH_CHECK(status == ACL_SUCCESS, "o_proj_allreduce ACLNN workspace query failed: ", aclGetRecentErrMsg());
+    TORCH_CHECK(bytes <= INT64_MAX, "o_proj_allreduce ACLNN workspace exceeds the tensor allocation limit");
+    at::Tensor scratch;
+    if (bytes) {
+        scratch = at::empty({static_cast<int64_t>(bytes)}, x.options().dtype(at::kByte));
+        scratch.record_stream(stream);
+    }
+
+    // Keep the tensors and their descriptors alive through host queue submission.
+    auto launch = [tensors, desc, scratch, bytes, executor, aclStream]() -> int {
+        auto result = execute(bytes ? scratch.data_ptr() : nullptr, bytes, executor, aclStream);
+        TORCH_CHECK(result == ACL_SUCCESS, "o_proj_allreduce ACLNN execution failed: ", aclGetRecentErrMsg());
+        return result;
+    };
+    at_npu::native::OpCommand::RunOpApi("aclnnSglOprojAllreduce", launch);
 }
 }  // namespace
 
