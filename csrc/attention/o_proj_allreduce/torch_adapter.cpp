@@ -69,19 +69,25 @@ void o_proj_npu(const at::Tensor &x, const at::Tensor &packed_weight, const at::
     auto stream = c10_npu::getCurrentNPUStream();
     const auto aclStream = stream.stream(false);
     check_workspace(workspace, rank, world, aclStream);
-    for (const auto *ptr : {x.data_ptr(), packed_weight.data_ptr(), deq_scale.data_ptr(), quant_bias.data_ptr(),
-                            out.data_ptr()}) {
+    for (const auto *ptr :
+         {x.data_ptr(), packed_weight.data_ptr(), deq_scale.data_ptr(), quant_bias.data_ptr(), out.data_ptr()}) {
         TORCH_CHECK(reinterpret_cast<uintptr_t>(ptr) % 32 == 0, "o_proj_allreduce: unaligned MTE operand");
     }
 
     static auto query = reinterpret_cast<decltype(&aclnnSglOprojAllreduceGetWorkspaceSize)>(
         sgl_cann::op_api_symbol("aclnnSglOprojAllreduceGetWorkspaceSize"));
-    static auto execute = reinterpret_cast<decltype(&aclnnSglOprojAllreduce)>(
-        sgl_cann::op_api_symbol("aclnnSglOprojAllreduce"));
+    static auto execute =
+        reinterpret_cast<decltype(&aclnnSglOprojAllreduce)>(sgl_cann::op_api_symbol("aclnnSglOprojAllreduce"));
     // The in-place HCCL window appears once in the generated ACLNN interface.
     const std::array<at::Tensor, 8> tensors = {x, packed_weight, scale, offset, deq_scale, quant_bias, workspace, out};
-    const std::array<aclDataType, 8> types = {x.scalar_type() == at::kChar ? ACL_INT8 : ACL_BF16, ACL_INT8,
-                                              ACL_FLOAT, ACL_FLOAT, ACL_FLOAT, ACL_INT32, ACL_UINT8, ACL_BF16};
+    const std::array<aclDataType, 8> types = {x.scalar_type() == at::kChar ? ACL_INT8 : ACL_BF16,
+                                              ACL_INT8,
+                                              ACL_FLOAT,
+                                              ACL_FLOAT,
+                                              ACL_FLOAT,
+                                              ACL_INT32,
+                                              ACL_UINT8,
+                                              ACL_BF16};
     std::array<std::shared_ptr<aclTensor>, 8> desc;
     for (size_t i = 0; i < tensors.size(); ++i) {
         desc[i] = sgl_cann::tensor_descriptor(tensors[i], types[i]);

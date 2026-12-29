@@ -58,11 +58,10 @@ ge::graphStatus TilingOprojAllreduce(gert::TilingContext *ctx)
     const int64_t k = input->GetStorageShape().GetDim(1);
     const int64_t n = elements(kDeqScale);
     const bool prepared = desc->GetDataType() == ge::DT_INT8;
-    if ((!prepared && desc->GetDataType() != ge::DT_BF16) || m <= 0 || m > OProj::kMaxM ||
-        k <= 0 || k > OProj::kMaxK || k % 64 != 0 || n <= 0 || n > OProj::kTileN * OProj::kMaxTiles ||
-        n % OProj::kTileN != 0 || elements(kPacked) != k * n || elements(kQuantBias) != n ||
-        elements(kScale) != (prepared && *dynamic ? m : 1) || elements(kOffset) != 1 ||
-        elements(kHcclWindow) != o_proj_workspace_size(*world)) {
+    if ((!prepared && desc->GetDataType() != ge::DT_BF16) || m <= 0 || m > OProj::kMaxM || k <= 0 || k > OProj::kMaxK ||
+        k % 64 != 0 || n <= 0 || n > OProj::kTileN * OProj::kMaxTiles || n % OProj::kTileN != 0 ||
+        elements(kPacked) != k * n || elements(kQuantBias) != n || elements(kScale) != (prepared && *dynamic ? m : 1) ||
+        elements(kOffset) != 1 || elements(kHcclWindow) != o_proj_workspace_size(*world)) {
         return ge::GRAPH_FAILED;
     }
 

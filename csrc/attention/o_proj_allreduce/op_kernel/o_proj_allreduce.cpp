@@ -20,9 +20,9 @@ __aicore__ inline void RunOProj(GM_ADDR x, GM_ADDR weight, GM_ADDR scale, GM_ADD
 
 // CANN compiles BF16 and prepared INT8 inputs separately. The tiling key
 // selects static or per-token quantization for each input type.
-extern "C" __global__ __aicore__ void sgl_oproj_allreduce(
-    GM_ADDR x, GM_ADDR weight, GM_ADDR scale, GM_ADDR offset, GM_ADDR deq, GM_ADDR bias, GM_ADDR window,
-    GM_ADDR windowRef, GM_ADDR out, GM_ADDR workspace, GM_ADDR tiling)
+extern "C" __global__ __aicore__ void sgl_oproj_allreduce(GM_ADDR x, GM_ADDR weight, GM_ADDR scale, GM_ADDR offset,
+                                                          GM_ADDR deq, GM_ADDR bias, GM_ADDR window, GM_ADDR windowRef,
+                                                          GM_ADDR out, GM_ADDR workspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     REGISTER_TILING_DEFAULT(OProj::TilingData);
@@ -32,7 +32,7 @@ extern "C" __global__ __aicore__ void sgl_oproj_allreduce(
         RunOProj<false, prepared>(x, weight, scale, offset, deq, bias, out, windowRef, data.m, data.n, data.k,
                                   data.rank, data.rounds, data.tileBytes);
     } else if (TILING_KEY_IS(2)) {
-        RunOProj<true, prepared>(x, weight, scale, offset, deq, bias, out, windowRef, data.m, data.n, data.k,
-                                 data.rank, data.rounds, data.tileBytes);
+        RunOProj<true, prepared>(x, weight, scale, offset, deq, bias, out, windowRef, data.m, data.n, data.k, data.rank,
+                                 data.rounds, data.tileBytes);
     }
 }
