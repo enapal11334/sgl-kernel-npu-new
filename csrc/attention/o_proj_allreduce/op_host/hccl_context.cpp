@@ -8,6 +8,10 @@
 #include <strings.h>
 #include <vector>
 
+// NPUGuard.h pulls in torch_npu's bundled HCCL headers with the same include guards as CANN.
+// Load the SDK declarations first so hccl_comm.h sees the matching types.
+#include <hccl/hccl.h>
+
 #include <ATen/ATen.h>
 #include <torch/custom_class.h>
 #include <torch/library.h>
